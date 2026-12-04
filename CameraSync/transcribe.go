@@ -226,21 +226,25 @@ type anthropicMessage struct {
 }
 
 type anthropicSystemBlock struct {
-	Type         string                 `json:"type"`
-	Text         string                 `json:"text"`
-	CacheControl map[string]string      `json:"cache_control,omitempty"`
+	Type         string            `json:"type"`
+	Text         string            `json:"text"`
+	CacheControl map[string]string `json:"cache_control,omitempty"`
 }
 
+// anthropicRequest intentionally omits `temperature`: current models
+// (claude-haiku-5-5 and other 5.x) reject it with a 400
+// "`temperature` is deprecated for this model". Only 4.x models accept it,
+// so sending it made every LLM call fail silently.
 type anthropicRequest struct {
-	Model       string                 `json:"model"`
-	MaxTokens   int                    `json:"max_tokens"`
-	Temperature float64                `json:"temperature"`
-	System      []anthropicSystemBlock `json:"system,omitempty"`
-	Messages    []anthropicMessage     `json:"messages"`
+	Model     string                 `json:"model"`
+	MaxTokens int                    `json:"max_tokens"`
+	System    []anthropicSystemBlock `json:"system,omitempty"`
+	Messages  []anthropicMessage     `json:"messages"`
 }
 
 type anthropicResponse struct {
 	Content []struct {
+		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
 	Error *struct {
@@ -248,11 +252,10 @@ type anthropicResponse struct {
 	} `json:"error"`
 }
 
-func callAnthropic(apiKey, model string, maxTokens int, temperature float64, systemPrompt, userContent string) (string, error) {
+func callAnthropic(apiKey, model string, maxTokens int, systemPrompt, userContent string) (string, error) {
 	reqBody := anthropicRequest{
-		Model:       model,
-		MaxTokens:   maxTokens,
-		Temperature: temperature,
+		Model:     model,
+		MaxTokens: maxTokens,
 		System: []anthropicSystemBlock{
 			{
 				Type:         "text",
@@ -300,10 +303,19 @@ func callAnthropic(apiKey, model string, maxTokens int, temperature float64, sys
 	if result.Error != nil {
 		return "", fmt.Errorf("API error: %s", result.Error.Message)
 	}
-	if len(result.Content) == 0 {
+	// Collect every text block, skipping `thinking` blocks. Current models
+	// may emit a thinking block first, so Content[0].Text is often empty.
+	var sb strings.Builder
+	for _, block := range result.Content {
+		if block.Type == "text" {
+			sb.WriteString(block.Text)
+		}
+	}
+	out := strings.TrimSpace(sb.String())
+	if out == "" {
 		return "", fmt.Errorf("empty response from API")
 	}
-	return strings.TrimSpace(result.Content[0].Text), nil
+	return out, nil
 }
 
 func generateTitle(apiKey, model, transcript string) (string, error) {
@@ -313,7 +325,7 @@ func generateTitle(apiKey, model, transcript string) (string, error) {
 		excerpt = excerpt[:1000]
 	}
 
-	title, err := callAnthropic(apiKey, model, 20, 0.65, titlePrompt,
+	title, err := callAnthropic(apiKey, model, 20, titlePrompt,
 		"Generate a title for this transcript excerpt:\n\n"+excerpt)
 	if err != nil {
 		return "", err
@@ -347,7 +359,7 @@ func enhanceTranscript(apiKey, model, prompt, transcript string) (string, error)
 		return transcript, nil
 	}
 
-	enhanced, err := callAnthropic(apiKey, model, 8000, 0.6, prompt,
+	enhanced, err := callAnthropic(apiKey, model, 8000, prompt,
 		"Please enhance this transcript:\n\n"+transcript)
 	if err != nil {
 		return "", err
