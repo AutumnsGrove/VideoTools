@@ -19,14 +19,14 @@ import (
 type verifyStatus int
 
 const (
-	verifyPass       verifyStatus = iota // destination matches source (identical size)
-	verifyCompressed                     // destination is a valid compressed version
-	verifyPlayable                       // video is playable (has duration) but unrecognized state
-	verifyMissing                        // destination does not exist
-	verifyEmpty                          // destination is 0 bytes (interrupted copy)
-	verifyCorrupt                        // destination exists but is broken (size mismatch + not compressed + not playable)
-	verifyTruncated                      // destination exists, wrong size, no compressed tag, but IS playable (partial?)
-	verifyEmptySource                    // source itself is 0 bytes (aborted recording) — nothing to verify
+	verifyPass        verifyStatus = iota // destination matches source (identical size)
+	verifyCompressed                      // destination is a valid compressed version
+	verifyPlayable                        // video is playable (has duration) but unrecognized state
+	verifyMissing                         // destination does not exist
+	verifyEmpty                           // destination is 0 bytes (interrupted copy)
+	verifyCorrupt                         // destination exists but is broken (size mismatch + not compressed + not playable)
+	verifyTruncated                       // destination exists, wrong size, no compressed tag, but IS playable (partial?)
+	verifyEmptySource                     // source itself is 0 bytes (aborted recording) — nothing to verify
 )
 
 func (v verifyStatus) String() string {
@@ -54,13 +54,13 @@ func (v verifyStatus) String() string {
 
 // verifyResult holds the audit result for one source file.
 type verifyResult struct {
-	src       string
-	dst       string
-	srcSize   int64
-	dstSize   int64
-	status    verifyStatus
-	detail    string // human-readable detail
-	fileType  string // "video" or "photo"
+	src      string
+	dst      string
+	srcSize  int64
+	dstSize  int64
+	status   verifyStatus
+	detail   string // human-readable detail
+	fileType string // "video" or "photo"
 }
 
 // probeDuration runs a lightweight ffprobe to get the duration of a video file.
@@ -90,12 +90,7 @@ func probeDuration(path string) float64 {
 
 // verifyFile checks whether a source file has a valid destination on the
 // external drive. It never modifies anything.
-func verifyFile(outputBase string, mf mediaFile, index int) verifyResult {
-	destDir := buildDestPath(outputBase, mf.date, mf.fileType)
-	ext := strings.ToLower(mf.path[strings.LastIndex(mf.path, "."):])
-	filename := generateFilename(index, mf.date, mf.fileType, ext)
-	destPath := destDir + "/" + filename
-
+func verifyFile(destPath string, mf mediaFile) verifyResult {
 	srcInfo, err := os.Stat(mf.path)
 	if err != nil {
 		return verifyResult{src: mf.path, dst: destPath, status: verifyCorrupt,
@@ -140,7 +135,7 @@ func verifyFile(outputBase string, mf mediaFile, index int) verifyResult {
 	}
 
 	// Size mismatch — check if it's a valid compressed version.
-	if isVideoPath(destPath) && checkCompressedTag(destPath) {
+	if isVideoPath(destPath) && compressedTagCheck(destPath) {
 		ratio := float64(dstInfo.Size()) / float64(srcInfo.Size()) * 100
 		res.status = verifyCompressed
 		res.detail = fmt.Sprintf("compressed (%.0f%%, %s → %s)",
@@ -207,30 +202,13 @@ func runVerify(cfg config, workers int) (verifyAudit, error) {
 		return audit, nil
 	}
 
-	// Group by date+type for per-day indexing (same logic as sync).
-	type dayKey struct {
-		date     string
-		fileType string
-	}
-	groups := make(map[dayKey][]mediaFile)
-	for _, f := range files {
-		k := dayKey{date: f.date.Format("2006-01-02"), fileType: f.fileType}
-		groups[k] = append(groups[k], f)
+	// Plan destinations against existing files by recording time/content.
+	jobs, err := planJobs(cfg.Destination, files)
+	if err != nil {
+		return audit, fmt.Errorf("planning destinations: %w", err)
 	}
 
-	type verifyJob struct {
-		file  mediaFile
-		index int
-	}
-
-	var jobs []verifyJob
-	for _, group := range groups {
-		for i, f := range group {
-			jobs = append(jobs, verifyJob{file: f, index: i + 1})
-		}
-	}
-
-	jobCh := make(chan verifyJob, len(jobs))
+	jobCh := make(chan job, len(jobs))
 	resultCh := make(chan verifyResult, len(jobs))
 	var wg sync.WaitGroup
 
@@ -239,7 +217,7 @@ func runVerify(cfg config, workers int) (verifyAudit, error) {
 		go func() {
 			defer wg.Done()
 			for j := range jobCh {
-				resultCh <- verifyFile(cfg.Destination, j.file, j.index)
+				resultCh <- verifyFile(j.destPath, j.file)
 			}
 		}()
 	}

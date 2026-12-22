@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,9 +45,17 @@ type copyResult struct {
 	err         error
 }
 
+type destEntry struct {
+	path    string
+	index   int
+	ext     string
+	size    int64
+	modTime time.Time
+}
+
 type job struct {
-	file  mediaFile
-	index int
+	file     mediaFile
+	destPath string
 }
 
 func getFileDate(path string) (time.Time, error) {
@@ -122,6 +131,9 @@ func discoverMedia(dcimPath string) ([]mediaFile, error) {
 	}
 
 	sort.Slice(files, func(i, j int) bool {
+		if files[i].date.Equal(files[j].date) {
+			return files[i].path < files[j].path
+		}
 		return files[i].date.Before(files[j].date)
 	})
 
@@ -167,6 +179,190 @@ func copyFile(src, dst string) error {
 	return nil
 }
 
+// compressedTagCheck is called to recognize videos compressed by this tool.
+// It is a variable so tests can stub the ffprobe call.
+var compressedTagCheck = checkCompressedTag
+
+// parseDestIndex extracts the sequence number from a destination filename such
+// as video-001-2026-12-21.mp4 (or a legacy ..._compressed.mp4 variant).
+func parseDestIndex(name, fileType, dateStr string) (int, bool) {
+	prefix := fileType + "-"
+	if !strings.HasPrefix(name, prefix) {
+		return 0, false
+	}
+	rest := name[len(prefix):]
+	dash := strings.IndexByte(rest, '-')
+	if dash <= 0 || dash >= len(rest)-1 {
+		return 0, false
+	}
+	num := rest[:dash]
+	for _, r := range num {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	index, err := strconv.Atoi(num)
+	if err != nil || index < 1 {
+		return 0, false
+	}
+	rest = rest[dash+1:]
+	if !strings.HasPrefix(rest, dateStr) {
+		return 0, false
+	}
+	rest = rest[len(dateStr):]
+	if strings.HasPrefix(rest, "_compressed") {
+		rest = rest[len("_compressed"):]
+	}
+	if !strings.HasPrefix(rest, ".") || len(rest) < 2 || strings.Contains(rest[1:], ".") {
+		return 0, false
+	}
+	return index, true
+}
+
+func listDayDestinations(destDir, fileType string, date time.Time) ([]destEntry, error) {
+	dirEntries, err := os.ReadDir(destDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	dateStr := date.Format("2006-01-02")
+	var out []destEntry
+	for _, de := range dirEntries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		index, ok := parseDestIndex(name, fileType, dateStr)
+		if !ok {
+			continue
+		}
+		info, err := de.Info()
+		if err != nil {
+			return nil, fmt.Errorf("stat %s: %w", filepath.Join(destDir, name), err)
+		}
+		out = append(out, destEntry{
+			path:    filepath.Join(destDir, name),
+			index:   index,
+			ext:     strings.ToLower(filepath.Ext(name)),
+			size:    info.Size(),
+			modTime: info.ModTime(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].index != out[j].index {
+			return out[i].index < out[j].index
+		}
+		return out[i].path < out[j].path
+	})
+	return out, nil
+}
+
+// planDayGroup maps each source file for one day and type to a destination
+// path. Existing destinations are matched by recording time plus size (plain
+// copy) or compressed tag (video), never by card position alone. Unmatched
+// files are numbered after the highest existing file in that day's folder.
+func planDayGroup(outputBase string, group []mediaFile) ([]job, error) {
+	if len(group) == 0 {
+		return nil, nil
+	}
+	destDir := buildDestPath(outputBase, group[0].date, group[0].fileType)
+	entries, err := listDayDestinations(destDir, group[0].fileType, group[0].date)
+	if err != nil {
+		return nil, fmt.Errorf("reading destination %s: %w", destDir, err)
+	}
+
+	maxIndex := 0
+	for _, e := range entries {
+		if e.index > maxIndex {
+			maxIndex = e.index
+		}
+	}
+
+	used := make([]bool, len(entries))
+	matched := make([]bool, len(group))
+	planned := make([]job, len(group))
+
+	for i, mf := range group {
+		srcInfo, err := os.Stat(mf.path)
+		if err != nil || srcInfo.Size() == 0 {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(mf.path))
+
+		// Prefer an uncompressed exact copy with the same recording time.
+		match := -1
+		for j, e := range entries {
+			if used[j] || e.ext != ext || !e.modTime.Equal(srcInfo.ModTime()) {
+				continue
+			}
+			if e.size == srcInfo.Size() {
+				match = j
+				break
+			}
+		}
+		// Otherwise match an in-place compressed copy (videos only).
+		if match < 0 && group[0].fileType == "video" {
+			for j, e := range entries {
+				if used[j] || e.ext != ext || !e.modTime.Equal(srcInfo.ModTime()) {
+					continue
+				}
+				if e.size > 0 && compressedTagCheck(e.path) {
+					match = j
+					break
+				}
+			}
+		}
+		if match >= 0 {
+			used[match] = true
+			matched[i] = true
+			planned[i] = job{file: mf, destPath: entries[match].path}
+		}
+	}
+
+	next := maxIndex + 1
+	for i, mf := range group {
+		if matched[i] {
+			continue
+		}
+		srcInfo, err := os.Stat(mf.path)
+		if err == nil && srcInfo.Size() == 0 {
+			planned[i] = job{file: mf}
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(mf.path))
+		name := generateFilename(next, mf.date, mf.fileType, ext)
+		planned[i] = job{file: mf, destPath: filepath.Join(destDir, name)}
+		next++
+	}
+	return planned, nil
+}
+
+// planJobs groups discovered files by day and type, then plans a destination
+// for every file in chronological order.
+func planJobs(outputBase string, files []mediaFile) ([]job, error) {
+	type dayKey struct {
+		date     string
+		fileType string
+	}
+	groups := make(map[dayKey][]mediaFile)
+	for _, f := range files {
+		k := dayKey{date: f.date.Format("2006-01-02"), fileType: f.fileType}
+		groups[k] = append(groups[k], f)
+	}
+
+	var jobs []job
+	for _, group := range groups {
+		planned, err := planDayGroup(outputBase, group)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, planned...)
+	}
+	return jobs, nil
+}
+
 // checkCompressedTag runs a lightweight ffprobe to see if a file on disk
 // carries our "camera-sync/compressed" metadata comment. Only called when
 // sizes don't match, so the extra exec is rare.
@@ -192,22 +388,21 @@ func checkCompressedTag(path string) bool {
 	return data.Format.Tags["comment"] == compressedByUs
 }
 
-func processFile(ctx context.Context, outputBase string, mf mediaFile, index int, dryRun bool) copyResult {
-	destDir := buildDestPath(outputBase, mf.date, mf.fileType)
-	ext := strings.ToLower(filepath.Ext(mf.path))
-	filename := generateFilename(index, mf.date, mf.fileType, ext)
-	destPath := filepath.Join(destDir, filename)
-
+func processFile(ctx context.Context, mf mediaFile, destPath string, dryRun bool) copyResult {
 	// Check source file integrity — reject 0-byte files.
 	srcInfo, err := os.Stat(mf.path)
 	if err != nil {
-		return copyResult{src: mf.path, err: fmt.Errorf("cannot stat source: %w", err)}
+		return copyResult{src: mf.path, dst: destPath, err: fmt.Errorf("cannot stat source: %w", err)}
 	}
 	if srcInfo.Size() == 0 {
 		// Aborted/unfinalized recording. Nothing to copy — report it as an
 		// empty source rather than a failure so it doesn't fail the run.
 		return copyResult{src: mf.path, dst: destPath, emptySource: true, reason: "0-byte recording on card"}
 	}
+	if destPath == "" {
+		return copyResult{src: mf.path, err: fmt.Errorf("no destination path planned")}
+	}
+	destDir := filepath.Dir(destPath)
 
 	// If destination exists, verify its integrity against source.
 	if dstInfo, err := os.Stat(destPath); err == nil {
@@ -216,7 +411,7 @@ func processFile(ctx context.Context, outputBase string, mf mediaFile, index int
 		}
 		// Size mismatch — check if destination was compressed by us before
 		// assuming it's corrupt. Only probe video files with non-zero size.
-		if dstInfo.Size() > 0 && isVideoPath(destPath) && checkCompressedTag(destPath) {
+		if dstInfo.Size() > 0 && isVideoPath(destPath) && compressedTagCheck(destPath) {
 			return copyResult{src: mf.path, dst: destPath, skipped: true, reason: "compressed"}
 		}
 		// Genuinely incomplete/corrupt — needs (re-)copy.
@@ -287,22 +482,10 @@ func runSync(ctx context.Context, cfg config, dryRun bool) (syncResult, error) {
 		return res, nil
 	}
 
-	// Group by date+type for per-day indexing.
-	type dayKey struct {
-		date     string
-		fileType string
-	}
-	groups := make(map[dayKey][]mediaFile)
-	for _, f := range files {
-		k := dayKey{date: f.date.Format("2006-01-02"), fileType: f.fileType}
-		groups[k] = append(groups[k], f)
-	}
-
-	var jobs []job
-	for _, group := range groups {
-		for i, f := range group {
-			jobs = append(jobs, job{file: f, index: i + 1})
-		}
+	// Group by date+type and plan destinations against what already exists.
+	jobs, err := planJobs(cfg.Destination, files)
+	if err != nil {
+		return res, fmt.Errorf("planning destinations: %w", err)
 	}
 
 	jobCh := make(chan job, len(jobs))
@@ -315,10 +498,10 @@ func runSync(ctx context.Context, cfg config, dryRun bool) (syncResult, error) {
 			defer wg.Done()
 			for j := range jobCh {
 				if ctx.Err() != nil {
-					resultCh <- copyResult{src: j.file.path, err: ctx.Err()}
+					resultCh <- copyResult{src: j.file.path, dst: j.destPath, err: ctx.Err()}
 					continue
 				}
-				resultCh <- processFile(ctx, cfg.Destination, j.file, j.index, dryRun)
+				resultCh <- processFile(ctx, j.file, j.destPath, dryRun)
 			}
 		}()
 	}

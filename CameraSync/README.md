@@ -97,9 +97,10 @@ Files are organized by date with ordinal day suffixes:
 
 1. Recursively scans the source DCIM path for media files
 2. Groups files by date and type (video/photo)
-3. Copies concurrently using a goroutine worker pool
-4. Skips files that already exist at the destination
-5. Preserves file modification times
+3. Matches existing destination files by recording time plus size (or compressed tag), never by card position; new files are numbered after the highest existing number in that day's folder
+4. Copies concurrently using a goroutine worker pool
+5. Skips files already at the destination (identical or compressed)
+6. Preserves file modification times
 
 ## CLI Flags
 
